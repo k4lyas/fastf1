@@ -1,12 +1,17 @@
 import asyncio
 import logging
 import os
+import sys
+import socket
+import urllib.request
+import msvcrt
 import traceback
 import fastf1
 import pandas as pd
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import (
     Message,
@@ -19,16 +24,43 @@ from aiogram.types import (
 )
 from fastf1.ergast import Ergast
 
-load_dotenv()
+# Базовая директория скрипта (чтобы Task Scheduler всегда видел .env и cache)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# --- Защита от повторного запуска ---
+# Если бот уже работает (например, забыли закрыть предыдущую копию),
+# эта копия сразу завершится вместо того, чтобы плодить дубли,
+# которые начинают конкурировать за один и тот же Telegram-токен.
+_LOCK_PATH = os.path.join(BASE_DIR, '.f1_bot.lock')
+_lock_file = open(_LOCK_PATH, 'a+')
+try:
+    _lock_file.seek(0)
+    msvcrt.locking(_lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+except (OSError, PermissionError):
+    sys.stderr.write("Бот уже запущен (обнаружен работающий процесс f1.py). Выход.\n")
+    sys.exit(1)
+# _lock_file держим открытым на весь срок жизни процесса — как только
+# процесс завершится (в т.ч. аварийно), ОС сама снимет блокировку.
+
+load_dotenv(os.path.join(BASE_DIR, '.env'))
 
 ergast = Ergast()
 
-logging.basicConfig(level=logging.INFO)
+LOG_FILE = os.path.join(BASE_DIR, 'bot.log')
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
 logger = logging.getLogger(__name__)
 
-if not os.path.exists('cache'):
-    os.makedirs('cache')
-fastf1.Cache.enable_cache('cache')
+CACHE_DIR = os.path.join(BASE_DIR, 'cache')
+if not os.path.exists(CACHE_DIR):
+    os.makedirs(CACHE_DIR)
+fastf1.Cache.enable_cache(CACHE_DIR)
 
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
@@ -46,11 +78,10 @@ COUNTRY_FLAGS = {
     'Spain': '🇪🇸', 'Austria': '🇦🇹', 'Great Britain': '🇬🇧', 'United Kingdom': '🇬🇧',
     'Hungary': '🇭🇺', 'Belgium': '🇧🇪', 'Netherlands': '🇳🇱', 'Azerbaijan': '🇦🇿',
     'Singapore': '🇸🇬', 'Mexico': '🇲🇽', 'Brazil': '🇧🇷', 'Qatar': '🇶🇦',
-    'Abu Dhabi': '🇦🇪', 'UAE': '🇦🇪', 'Portugal': '🇵🇹', 'France': '🇫🇷',
+    'Abu Dhabi': '🇦🇪', 'UAE': '🇦🇪', 'United Arab Emirates': '🇦🇪', 'Portugal': '🇵🇹', 'France': '🇫🇷',
     'Germany': '🇩🇪', 'Turkey': '🇹🇷', 'Russia': '🇷🇺', 'South Africa': '🇿🇦',
 }
 
-# Флаги пилотов текущего состава 2026 — по фамилии (нижний регистр)
 # Флаги пилотов текущего состава 2026 — по фамилии (нижний регистр)
 DRIVER_FLAGS = {
     'antonelli': '🇮🇹', 'hamilton': '🇬🇧', 'russell': '🇬🇧', 'leclerc': '🇲🇨',
@@ -58,10 +89,12 @@ DRIVER_FLAGS = {
     'lawson': '🇳🇿', 'gasly': '🇫🇷', 'lindblad': '🇬🇧', 'colapinto': '🇦🇷',
     'bearman': '🇬🇧', 'bortoleto': '🇧🇷', 'sainz': '🇪🇸', 'albon': '🇹🇭',
     'ocon': '🇫🇷', 'alonso': '🇪🇸', 'stroll': '🇨🇦', 'bottas': '🇫🇮',
-    
+    'tsunoda': '🇯🇵', 'hirakawa': '🇯🇵',
+
     # Добавляем вариации с оригинальными символами для API
     'hulkenberg': '🇩🇪', 'hülkenberg': '🇩🇪',
     'perez': '🇲🇽', 'pérez': '🇲🇽',
+    'camara': '🇧🇷', 'câmara': '🇧🇷',
 }
 
 # Флаги команд — по стране базирования (для кубка конструкторов)
@@ -71,6 +104,11 @@ CONSTRUCTOR_FLAGS = {
     'RB F1 Team': '🇮🇹', 'Haas F1 Team': '🇺🇸', 'Audi': '🇩🇪',
     'Cadillac F1 Team': '🇺🇸',
 }
+
+# Москва — UTC+3 круглый год (без перехода на летнее/зимнее время)
+MOSCOW_OFFSET = timedelta(hours=3)
+
+WEEKDAYS_RU = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 
 # расписание сезона грузим один раз и держим в памяти
 _schedule_cache = None
@@ -118,7 +156,7 @@ def get_driver_best_q_time(row):
 
 def format_session_results(session):
     results = session.results
-    text = f"🏁 **{session.name} — {session.event['EventName']} {SEASON}**\n\n"
+    text = f"🏁 {session.name} — {session.event['EventName']} {SEASON}\n\n"
 
     is_quali = any(col in results.columns and results[col].notna().any() for col in ['Q1', 'Q2', 'Q3'])
 
@@ -139,7 +177,7 @@ def format_session_results(session):
             else:
                 time_str = status if status else '—'
 
-        text += f"**{pos}. {flag} {driver_name} #{number}** ({team_name}) — `{time_str}`\n"
+        text += f"{pos}. {flag} {driver_name} #{number} ({team_name}) — `{time_str}`\n"
 
     return text
 
@@ -148,7 +186,7 @@ def format_driver_standings(season):
     result = ergast.get_driver_standings(season=season)
     df = result.content[0]
 
-    text = f"👤 **Личный зачёт пилотов — {season}**\n\n"
+    text = f"👤 Личный зачёт пилотов — {season}\n\n"
     for _, row in df.iterrows():
         pos = row['position']
         flag = get_driver_flag(row.get('familyName', ''))
@@ -156,7 +194,7 @@ def format_driver_standings(season):
         points = row['points']
         team = row['constructorNames'][0] if row['constructorNames'] else "N/A"
 
-        text += f"**{pos}. {flag} {name}** ({team}) — `{points} очк.`\n"
+        text += f"{pos}. {flag} {name} ({team}) — `{points} очк.`\n"
 
     return text
 
@@ -165,14 +203,14 @@ def format_constructor_standings(season):
     result = ergast.get_constructor_standings(season=season)
     df = result.content[0]
 
-    text = f"🏆 **Кубок конструкторов — {season}**\n\n"
+    text = f"🏆 Кубок конструкторов — {season}\n\n"
     for _, row in df.iterrows():
         pos = row['position']
         team = row['constructorName']
         flag = get_constructor_flag(team)
         points = row['points']
 
-        text += f"**{pos}. {flag} {team}** — `{points} очк.`\n"
+        text += f"{pos}. {flag} {team} — `{points} очк.`\n"
 
     return text
 
@@ -201,6 +239,58 @@ def build_weekends_keyboard():
     return kb
 
 
+def format_weekend_schedule(event) -> str:
+    """Форматирует расписание всех сессий уикенда по времени Москвы (UTC+3)."""
+    event_name = event['EventName']
+    flag = get_flag(event['Country'])
+    lines = [f"{flag} {event_name}"]
+
+    has_sessions = False
+    for i in range(1, 6):
+        name = event.get(f'Session{i}')
+        if pd.isna(name) or not name:
+            continue
+        has_sessions = True
+        utc_dt = event.get(f'Session{i}DateUtc')
+        if utc_dt is None or pd.isna(utc_dt):
+            lines.append(f"🏁 {name}\nТочное время пока неизвестно")
+        else:
+            local_dt = utc_dt + MOSCOW_OFFSET
+            weekday = WEEKDAYS_RU[local_dt.weekday()]
+            lines.append(
+                f"🏁 {name}\n"
+                f"📅 {local_dt.strftime('%d.%m.%Y')} ({weekday}) • 🕐 {local_dt.strftime('%H:%M')} МСК"
+            )
+
+    if not has_sessions:
+        lines.append("❌ Расписание сессий пока недоступно.")
+
+    return "\n\n".join(lines)
+
+
+def build_calendar_gp_keyboard():
+    schedule = get_schedule()
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    row = []
+    for _, event in schedule.iterrows():
+        round_num = int(event['RoundNumber'])
+        flag = get_flag(event['Country'])
+        label = f"{flag} {event['EventName']}"
+        row.append(InlineKeyboardButton(text=label, callback_data=f"calgp:{round_num}"))
+        if len(row) == 2:
+            kb.inline_keyboard.append(row)
+            row = []
+    if row:
+        kb.inline_keyboard.append(row)
+    return kb
+
+
+def build_calendar_back_to_gp_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 К списку Гран-при", callback_data="calback:gp")],
+    ])
+
+
 def build_sessions_keyboard(round_num):
     schedule = get_schedule()
     event = schedule[schedule['RoundNumber'] == round_num].iloc[0]
@@ -209,6 +299,15 @@ def build_sessions_keyboard(round_num):
         name = event.get(f'Session{i}')
         if pd.notna(name) and name:
             kb.inline_keyboard.append([InlineKeyboardButton(text=name, callback_data=f"sess:{round_num}:{i}")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 К списку Гран-при", callback_data="wkback:gp")])
+    return kb
+
+
+def build_weekend_back_to_sessions_keyboard(round_num):
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 К сессиям этапа", callback_data=f"wkback:sess:{round_num}")],
+        [InlineKeyboardButton(text="🏁 К списку Гран-при", callback_data="wkback:gp")],
+    ])
     return kb
 
 
@@ -225,7 +324,7 @@ main_menu_kb = ReplyKeyboardMarkup(
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "🏎 **F1 Bot запущен!**\n\nВыбери, что интересует:",
+        "🏎 F1 Bot запущен!\n\nВыбери, что интересует:",
         reply_markup=main_menu_kb,
         parse_mode="Markdown"
     )
@@ -251,40 +350,12 @@ async def cmd_calendar(message: Message):
     status_msg = await message.answer("⏳ Загружаю календарь сезона...")
     try:
         loop = asyncio.get_running_loop()
-        schedule = await loop.run_in_executor(None, get_schedule)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-
-        text = f"📅 **Календарь сезона {SEASON}**\n\n"
-        for _, event in schedule.iterrows():
-            flag = get_flag(event['Country'])
-            round_num = int(event['RoundNumber'])
-            event_date = event['EventDate']  # Дата гонки (воскресенье)
-            
-            if pd.notna(event_date):
-                # Достаем дату первой сессии (пятница) или вычитаем 2 дня от воскресенья
-                session1_date = event.get('Session1Date')
-                fri_date = session1_date if pd.notna(session1_date) else (event_date - pd.Timedelta(days=2))
-                
-                # Форматируем интервал: ДД.ММ – ДД.ММ
-                date_str = f"{fri_date.strftime('%d.%m.')} – {event_date.strftime('%d.%m.')}"
-            else:
-                date_str = '—'
-
-            status = "✅" if pd.notna(event_date) and event_date < now else "🔜"
-            sprint_mark = " 🏃" if 'Sprint' in str(event.get('EventFormat', '')) else ""
-
-            text += f"{status} {flag} **R{round_num}. {event['EventName']}**{sprint_mark} — {date_str}\n"
-
-        if len(text) > 4000:
-            for i in range(0, len(text), 4000):
-                await message.answer(text[i:i + 4000], parse_mode="Markdown")
-            await status_msg.delete()
-        else:
-            await status_msg.edit_text(text, parse_mode="Markdown")
-
+        await loop.run_in_executor(None, get_schedule)
+        kb = build_calendar_gp_keyboard()
+        await status_msg.edit_text(f"Выбери Гран-при сезона {SEASON}:", reply_markup=kb)
     except Exception:
         logger.error(traceback.format_exc())
-        await status_msg.edit_text("❌ Не удалось загрузить календарь.")
+        await status_msg.edit_text("❌ Не удалось загрузить календарь сезона.")
 
 
 @dp.message(Command("drivers"))
@@ -327,13 +398,59 @@ async def cmd_constructors_standings(message: Message):
         await status_msg.edit_text("❌ Не удалось загрузить кубок конструкторов.")
 
 
-@dp.callback_query(F.data.startswith("wknd:"))
-async def on_weekend_selected(callback: CallbackQuery):
+async def show_calendar_gp_list(message):
+    kb = build_calendar_gp_keyboard()
+    await message.edit_text(f"Выбери Гран-при сезона {SEASON}:", reply_markup=kb)
+
+
+async def show_calendar_weekend_schedule(message, round_num):
+    schedule = get_schedule()
+    event = schedule[schedule['RoundNumber'] == round_num].iloc[0]
+    text = format_weekend_schedule(event)
+    kb = build_calendar_back_to_gp_keyboard()
+    await message.edit_text(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "calback:gp")
+async def on_calendar_back(callback: CallbackQuery):
+    await show_calendar_gp_list(callback.message)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("calgp:"))
+async def on_calendar_gp_selected(callback: CallbackQuery):
     round_num = int(callback.data.split(":")[1])
+    await show_calendar_weekend_schedule(callback.message, round_num)
+    await callback.answer()
+
+
+async def show_weekend_gp_list(message):
+    kb = build_weekends_keyboard()
+    await message.edit_text(f"Выбери Гран-при сезона {SEASON}:", reply_markup=kb)
+
+
+async def show_weekend_sessions(message, round_num):
     kb = build_sessions_keyboard(round_num)
     schedule = get_schedule()
     event_name = schedule[schedule['RoundNumber'] == round_num].iloc[0]['EventName']
-    await callback.message.edit_text(f"**{event_name}** — выбери сессию:", reply_markup=kb)
+    await message.edit_text(f"{event_name} — выбери сессию:", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("wkback:"))
+async def on_weekend_back(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if parts[1] == "gp":
+        await show_weekend_gp_list(callback.message)
+    elif parts[1] == "sess":
+        round_num = int(parts[2])
+        await show_weekend_sessions(callback.message, round_num)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("wknd:"))
+async def on_weekend_selected(callback: CallbackQuery):
+    round_num = int(callback.data.split(":")[1])
+    await show_weekend_sessions(callback.message, round_num)
     await callback.answer()
 
 
@@ -344,6 +461,8 @@ async def on_session_selected(callback: CallbackQuery):
 
     await callback.message.edit_text("⏳ Скачиваю данные сессии...")
     await callback.answer()
+
+    kb = build_weekend_back_to_sessions_keyboard(round_num)
 
     try:
         loop = asyncio.get_running_loop()
@@ -356,35 +475,58 @@ async def on_session_selected(callback: CallbackQuery):
         session = await loop.run_in_executor(None, fetch)
 
         if session.results is None or session.results.empty:
-            await callback.message.edit_text("❌ Результаты для этой сессии ещё не опубликованы.")
+            await callback.message.edit_text("❌ Результаты для этой сессии ещё не опубликованы.", reply_markup=kb)
             return
 
         text = format_session_results(session)
 
         if len(text) > 4000:
             await callback.message.edit_text(text[:4000], parse_mode="Markdown")
-            for i in range(4000, len(text), 4000):
-                await callback.message.answer(text[i:i + 4000], parse_mode="Markdown")
+            chunks = [text[i:i + 4000] for i in range(4000, len(text), 4000)]
+            for chunk in chunks[:-1]:
+                await callback.message.answer(chunk, parse_mode="Markdown")
+            if chunks:
+                await callback.message.answer(chunks[-1], parse_mode="Markdown", reply_markup=kb)
+            else:
+                await callback.message.answer("⬇️", reply_markup=kb)
         else:
-            await callback.message.edit_text(text, parse_mode="Markdown")
+            await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=kb)
 
     except Exception:
         logger.error(traceback.format_exc())
-        await callback.message.edit_text("❌ Ошибка при получении данных сессии.")
+        await callback.message.edit_text("❌ Ошибка при получении данных сессии.", reply_markup=kb)
+
+
+def create_bot() -> Bot:
+    session = AiohttpSession()
+    # Принудительно используем только IPv4
+    session._connector_init["family"] = socket.AF_INET
+    return Bot(token=TOKEN, session=session)
 
 
 async def main():
-    bot = Bot(token=TOKEN)
-
-    await bot.set_my_commands([
-        BotCommand(command="weekend", description="Выбрать Гран-при и сессию"),
-        BotCommand(command="calendar", description="Календарь сезона"),
-        BotCommand(command="drivers", description="Личный зачёт пилотов"),
-        BotCommand(command="constructors", description="Кубок конструкторов"),
-    ])
-
-    await dp.start_polling(bot)
-
+    while True:
+        bot = create_bot()
+        try:
+            logger.info("Подключение к серверам Telegram...")
+            await bot.set_my_commands([
+                BotCommand(command="weekend", description="Выбрать Гран-при и сессию"),
+                BotCommand(command="calendar", description="Календарь сезона"),
+                BotCommand(command="drivers", description="Личный зачёт пилотов"),
+                BotCommand(command="constructors", description="Кубок конструкторов"),
+            ])
+            logger.info("Бот успешно запущен и готов к работе!")
+            # polling_timeout=10 не дает VPN-клиенту разрывать соединение по простою
+            await dp.start_polling(bot, polling_timeout=10)
+            logger.warning("Опрос Telegram завершился. Переподключение через 5 секунд...")
+        except Exception as e:
+            logger.warning(f"Ошибка связи с Telegram ({e}). Повтор через 5 секунд...")
+        finally:
+            try:
+                await bot.session.close()
+            except Exception:
+                pass
+        await asyncio.sleep(5)
 
 if __name__ == "__main__":
     asyncio.run(main())
