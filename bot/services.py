@@ -1,4 +1,5 @@
 import os
+import time
 import fastf1
 import pandas as pd
 from fastf1.ergast import Ergast
@@ -11,14 +12,18 @@ from bot.config import (
     MOSCOW_OFFSET,
     WEEKDAYS_RU,
 )
+from bot.fallback_2027 import build_fallback_2027_schedule
 
 os.makedirs(CACHE_DIR, exist_ok=True)
 fastf1.Cache.configure(cache_dir=CACHE_DIR)
 
 ergast = Ergast()
 
-# Кэш расписаний по сезонам (пустые расписания не кэшируем, чтобы бот сам подхватил публикацию)
+# Кэш официальных расписаний из FastF1 (постоянный, пока живёт процесс)
 _schedule_cache: dict[int, pd.DataFrame] = {}
+# Когда в последний раз проверяли FastF1 на наличие ещё не опубликованного сезона
+_fallback_checked_at: dict[int, float] = {}
+FALLBACK_RETRY_SECONDS = 6 * 3600  # перепроверяем FastF1 каждые 6 часов
 
 
 def get_schedule(season: int) -> pd.DataFrame:
@@ -26,9 +31,25 @@ def get_schedule(season: int) -> pd.DataFrame:
     if cached is not None and not cached.empty:
         return cached
 
+    now = time.monotonic()
+    last_check = _fallback_checked_at.get(season)
+    if (
+        season == 2027
+        and last_check is not None
+        and (now - last_check) < FALLBACK_RETRY_SECONDS
+    ):
+        return build_fallback_2027_schedule()
+
     schedule = fastf1.get_event_schedule(season, include_testing=False)
     if schedule is not None and not schedule.empty:
         _schedule_cache[season] = schedule
+        _fallback_checked_at.pop(season, None)
+        return schedule
+
+    if season == 2027:
+        _fallback_checked_at[season] = now
+        return build_fallback_2027_schedule()
+
     return schedule
 
 
@@ -111,6 +132,17 @@ def format_weekend_schedule(event, season: int) -> str:
     event_name = event["EventName"]
     flag = get_country_flag(event["Country"])
     lines = [f"{flag} {event_name} ({season})"]
+
+    is_fallback = bool(event.get("IsFallback", False))
+    if is_fallback:
+        start_dt = event.get("EventStartDate")
+        end_dt = event.get("EventDate")
+        if pd.notna(start_dt) and pd.notna(end_dt):
+            lines.append(
+                f"📅 Даты уикенда: {start_dt.strftime('%d.%m.%Y')} — {end_dt.strftime('%d.%m.%Y')}\n"
+                "ℹ️ Предварительный календарь: точное время сессий в МСК "
+                "появится автоматически, как только его опубликуют в FastF1."
+            )
 
     has_sessions = False
     for i in range(1, 6):

@@ -203,6 +203,16 @@ async def on_session_selected(callback: CallbackQuery):
 
     kb = build_weekend_back_to_sessions_keyboard(season, round_num)
 
+    schedule = get_schedule(season)
+    event_rows = schedule[schedule["RoundNumber"] == round_num]
+    if not event_rows.empty and bool(event_rows.iloc[0].get("IsFallback", False)):
+        await callback.message.edit_text(
+            f"📅 Сезон {season} ещё не опубликован в FastF1 — результаты и телеметрия "
+            "появятся автоматически после публикации расписания.",
+            reply_markup=kb,
+        )
+        return
+
     try:
         loop = asyncio.get_running_loop()
         session = await loop.run_in_executor(None, load_session, season, round_num, sess_num)
