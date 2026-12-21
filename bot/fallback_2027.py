@@ -32,14 +32,35 @@ FALLBACK_2027_EVENTS = [
     (24, "Abu Dhabi", "Abu Dhabi Grand Prix", "2027-12-10", "2027-12-12", True, "2027-12-12 13:00"),
 ]
 
-# Точное расписание всех сессий в UTC для этапов, где оно уже опубликовано
+# Точное расписание всех сессий в UTC для этапов, где оно уже подтверждено на сайтах трасс / F1.
 DETAILED_SESSIONS_UTC = {
+    1: (  # Bahrain Grand Prix (Sakhir, UTC+3, Sprint weekend)
+        "2027-03-12 11:30",  # Practice 1
+        "2027-03-12 15:30",  # Sprint Qualifying
+        "2027-03-13 12:00",  # Sprint
+        "2027-03-13 16:00",  # Qualifying
+        "2027-03-14 15:00",  # Race
+    ),
+    2: (  # Saudi Arabian Grand Prix (Jeddah, UTC+3)
+        "2027-03-19 13:30",  # Practice 1
+        "2027-03-19 17:00",  # Practice 2
+        "2027-03-20 13:30",  # Practice 3
+        "2027-03-20 17:00",  # Qualifying
+        "2027-03-21 18:00",  # Race
+    ),
     3: (  # Australian Grand Prix (Albert Park, Sprint weekend)
         "2027-04-02 01:30",  # Practice 1
         "2027-04-02 05:30",  # Sprint Qualifying
         "2027-04-03 02:00",  # Sprint
         "2027-04-03 06:00",  # Qualifying
         "2027-04-04 05:00",  # Race
+    ),
+    4: (  # Japanese Grand Prix (Suzuka, UTC+9, Sprint weekend)
+        "2027-04-09 02:30",  # Practice 1
+        "2027-04-09 06:30",  # Sprint Qualifying
+        "2027-04-10 02:00",  # Sprint
+        "2027-04-10 06:00",  # Qualifying
+        "2027-04-11 06:00",  # Race
     ),
 }
 
