@@ -68,7 +68,7 @@ if not os.path.exists(CACHE_DIR):
     os.makedirs(CACHE_DIR)
 fastf1.Cache.enable_cache(CACHE_DIR)
 
-TOKEN = os.getenv("BOT_TOKEN")
+TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN не найден. Проверь, что рядом с f1.py есть файл .env со строкой BOT_TOKEN=...")
 
@@ -510,29 +510,54 @@ def create_bot() -> Bot:
     return Bot(token=TOKEN, session=session)
 
 
+async def start_health_server():
+    port = os.getenv("PORT")
+    if not port:
+        return None
+    from aiohttp import web
+
+    async def handle(_request):
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", handle)
+    app.router.add_get("/health", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(port))
+    await site.start()
+    logger.info(f"Health-check сервер запущен на порту {port}")
+    return runner
+
+
 async def main():
-    while True:
-        bot = create_bot()
-        try:
-            logger.info("Подключение к серверам Telegram...")
-            await bot.set_my_commands([
-                BotCommand(command="weekend", description="Выбрать Гран-при и сессию"),
-                BotCommand(command="calendar", description="Календарь сезона"),
-                BotCommand(command="drivers", description="Личный зачёт пилотов"),
-                BotCommand(command="constructors", description="Кубок конструкторов"),
-            ])
-            logger.info("Бот успешно запущен и готов к работе!")
-            # polling_timeout=10 не дает VPN-клиенту разрывать соединение по простою
-            await dp.start_polling(bot, polling_timeout=10)
-            logger.warning("Опрос Telegram завершился. Переподключение через 5 секунд...")
-        except Exception as e:
-            logger.warning(f"Ошибка связи с Telegram ({e}). Повтор через 5 секунд...")
-        finally:
+    health_runner = await start_health_server()
+    try:
+        while True:
+            bot = create_bot()
             try:
-                await bot.session.close()
-            except Exception:
-                pass
-        await asyncio.sleep(5)
+                logger.info("Подключение к серверам Telegram...")
+                await bot.set_my_commands([
+                    BotCommand(command="weekend", description="Выбрать Гран-при и сессию"),
+                    BotCommand(command="calendar", description="Календарь сезона"),
+                    BotCommand(command="drivers", description="Личный зачёт пилотов"),
+                    BotCommand(command="constructors", description="Кубок конструкторов"),
+                ])
+                logger.info("Бот успешно запущен и готов к работе!")
+                # polling_timeout=10 не дает VPN-клиенту разрывать соединение по простою
+                await dp.start_polling(bot, polling_timeout=10)
+                logger.warning("Опрос Telegram завершился. Переподключение через 5 секунд...")
+            except Exception as e:
+                logger.warning(f"Ошибка связи с Telegram ({e}). Повтор через 5 секунд...")
+            finally:
+                try:
+                    await bot.session.close()
+                except Exception:
+                    pass
+            await asyncio.sleep(5)
+    finally:
+        if health_runner is not None:
+            await health_runner.cleanup()
 
 if __name__ == "__main__":
     asyncio.run(main())
